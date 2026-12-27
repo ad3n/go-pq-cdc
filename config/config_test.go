@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -748,4 +749,38 @@ func TestReadConfigYAMLStatusUpdateInterval(t *testing.T) {
 	cfg = read("0s")
 	require.NotNil(t, cfg.StatusUpdateInterval)
 	require.Zero(t, *cfg.StatusUpdateInterval)
+}
+
+func TestDSNSSLMode(t *testing.T) {
+	for _, mode := range []string{"", "disable", "allow", "prefer", "require", "verify-ca", "verify-full"} {
+		cfg := Config{Host: "::1", Port: 5432, Database: "db?sslmode=disable", Username: "a b", Password: "x +@/", SSLMode: mode}
+		for name, dsn := range map[string]string{"normal": cfg.DSN(), "replication": cfg.ReplicationDSN(), "replica": cfg.ReplicaDSN("standby:5433"), "plain": cfg.DSNWithoutSSL()} {
+			u, err := url.Parse(dsn)
+			require.NoError(t, err)
+			want := url.Values{}
+			if mode != "" {
+				want.Set("sslmode", mode)
+			}
+			if name == "replication" {
+				want.Set("replication", "database")
+			}
+			if name == "plain" {
+				want.Set("sslmode", "disable")
+			}
+			host := "[::1]:5432"
+			if name == "replica" {
+				host = "standby:5433"
+			}
+			assert.Equal(t, host, u.Host)
+			assert.Equal(t, want, u.Query())
+			assert.Equal(t, "/"+cfg.Database, u.Path)
+			assert.Equal(t, cfg.Username, u.User.Username())
+			password, ok := u.User.Password()
+			assert.True(t, ok && password == cfg.Password)
+		}
+		assert.Equal(t, mode, cfg.SSLMode)
+	}
+	cfg := Config{SSLMode: "invalid"}
+	cfg.SetDefault()
+	require.ErrorContains(t, cfg.Validate(), "invalid sslmode")
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ const DefaultReplicaRefreshInterval = 10 * time.Second
 type (
 	Config struct {
 		Logger      LoggerConfig       `json:"logger" yaml:"logger"`
+		SSLMode     string             `json:"sslmode,omitempty" yaml:"sslmode,omitempty"`
 		Host        string             `json:"host" yaml:"host"`
 		Username    string             `json:"username" yaml:"username"`
 		Password    string             `json:"password" yaml:"password"`
@@ -289,19 +291,35 @@ func validDNSName(name string) bool {
 }
 
 func (c *Config) DSN() string {
-	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s", url.QueryEscape(c.Username), url.QueryEscape(c.Password), c.Host, c.Port, c.Database)
+	return c.dsn(net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), false)
 }
 
 func (c *Config) ReplicationDSN() string {
-	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s?replication=database", url.QueryEscape(c.Username), url.QueryEscape(c.Password), c.Host, c.Port, c.Database)
+	return c.dsn(net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), true)
 }
 
 func (c *Config) ReplicaDSN(hostPort string) string {
-	return fmt.Sprintf("postgres://%s:%s@%s/%s", url.QueryEscape(c.Username), url.QueryEscape(c.Password), hostPort, c.Database)
+	return c.dsn(hostPort, false)
+}
+
+func (c *Config) dsn(address string, replication bool) string {
+	query := url.Values{}
+	if c.SSLMode != "" {
+		query.Set("sslmode", c.SSLMode)
+	}
+
+	if replication {
+		query.Set("replication", "database")
+	}
+
+	u := url.URL{Scheme: "postgres", User: url.UserPassword(c.Username, c.Password), Host: address, Path: "/" + c.Database, RawQuery: query.Encode()}
+	return u.String()
 }
 
 func (c *Config) DSNWithoutSSL() string {
-	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=disable", url.QueryEscape(c.Username), url.QueryEscape(c.Password), c.Host, c.Port, c.Database)
+	plain := *c
+	plain.SSLMode = "disable"
+	return plain.DSN()
 }
 
 func (c *Config) SetDefault() {
@@ -471,6 +489,12 @@ func (c *Config) ValidateHeartbeatInPublication(pubInfo *publication.Config) err
 
 func (c *Config) Validate() error {
 	var err error
+	switch c.SSLMode {
+	case "", "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+	default:
+		err = errors.Join(err, errors.New("invalid sslmode"))
+	}
+
 	if isEmpty(c.Host) {
 		err = errors.Join(err, errors.New("host cannot be empty"))
 	}
