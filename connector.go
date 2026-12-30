@@ -44,6 +44,7 @@ type (
 		prometheusRegistry metric.Registry
 		server             http.Server
 		stream             replication.Streamer
+		streamDone         <-chan struct{}
 		timescaleDB        *timescaledb.TimescaleDB
 		slot               *slot.Slot
 		cancelCh           chan os.Signal
@@ -76,18 +77,28 @@ func NewConnectorWithConfigFile(ctx context.Context, configFilePath string, list
 }
 
 func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc) (Connector, error) {
+	return newConnector(ctx, cfg, listenerFunc, false)
+}
+
+func NewEmbeddedConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc) (Connector, error) {
+	return newConnector(ctx, cfg, listenerFunc, true)
+}
+
+func newConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc, embedded bool) (Connector, error) {
 	cfg.SetDefault()
 	if err := cfg.Validate(); err != nil {
 		return nil, errors.Wrap(err, "config validation")
 	}
 
-	cfg.Print()
+	if !embedded {
+		cfg.Print()
+	}
 
 	logger.InitLogger(cfg.Logger.Logger)
 	applyVisibilityDiscovery(&cfg)
 
 	if cfg.IsSnapshotOnlyMode() {
-		return newSnapshotOnlyConnector(ctx, cfg, listenerFunc)
+		return newSnapshotOnlyConnector(ctx, cfg, listenerFunc, embedded)
 	}
 
 	conn, err := pq.NewConnection(ctx, cfg.DSN())
@@ -115,7 +126,13 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 		return nil, err
 	}
 
-	stream := replication.NewStream(cfg.ReplicationDSN(), cfg, m, listenerFunc)
+	var stream replication.Streamer
+	var streamDone <-chan struct{}
+	if embedded {
+		stream, streamDone = replication.NewEmbeddedStream(cfg.ReplicationDSN(), cfg, m, listenerFunc)
+	} else {
+		stream = replication.NewStream(cfg.ReplicationDSN(), cfg, m, listenerFunc)
+	}
 
 	sl := slot.NewSlot(cfg.ReplicationDSN(), cfg.DSN(), cfg.Slot, m, stream.(slot.XLogUpdater))
 
@@ -136,11 +153,17 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 		return nil, err
 	}
 
+	var server http.Server
+	if !embedded {
+		server = http.NewServer(cfg, prometheusRegistry, sl)
+	}
+
 	return &connector{
 		cfg:                &cfg,
 		stream:             stream,
+		streamDone:         streamDone,
 		prometheusRegistry: prometheusRegistry,
-		server:             http.NewServer(cfg, prometheusRegistry, sl),
+		server:             server,
 		slot:               sl,
 		heartbeat:          hb,
 		timescaleDB:        tdb,
@@ -151,7 +174,7 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 	}, nil
 }
 
-func newSnapshotOnlyConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc) (Connector, error) {
+func newSnapshotOnlyConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc, embedded bool) (Connector, error) {
 
 	m := metric.NewMetric("snapshot_only")
 
@@ -169,10 +192,15 @@ func newSnapshotOnlyConnector(ctx context.Context, cfg config.Config, listenerFu
 
 	logger.Info("snapshot-only mode enabled", "tables", len(snapshotTables))
 
+	var server http.Server
+	if !embedded {
+		server = http.NewServer(cfg, prometheusRegistry, nil)
+	}
+
 	return &connector{
 		cfg:                &cfg,
 		prometheusRegistry: prometheusRegistry,
-		server:             http.NewServer(cfg, prometheusRegistry, nil),
+		server:             server,
 		snapshotter:        snapshotter,
 		listenerFunc:       listenerFunc,
 		cancelCh:           make(chan os.Signal, 1),
@@ -243,7 +271,9 @@ func initializeSnapshot(ctx context.Context, cfg config.Config, tables publicati
 
 func (c *connector) Start(ctx context.Context) {
 	c.once.Do(func() {
-		go c.server.Listen()
+		if c.server != nil {
+			go c.server.Listen()
+		}
 	})
 
 	if c.cfg.IsSnapshotOnlyMode() {
@@ -314,12 +344,22 @@ func (c *connector) Start(ctx context.Context) {
 		go c.timescaleDB.SyncHyperTables(ctx)
 	}
 
-	signal.Notify(c.cancelCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGABRT, syscall.SIGQUIT)
+	if c.server != nil {
+		signal.Notify(c.cancelCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGABRT, syscall.SIGQUIT)
+	}
 
 	close(c.readyCh)
 
-	<-c.cancelCh
-	logger.Debug("cancel channel triggered")
+	if c.streamDone == nil {
+		<-c.cancelCh
+		return
+	}
+
+	select {
+	case <-c.cancelCh:
+	case <-ctx.Done():
+	case <-c.streamDone:
+	}
 }
 
 func (c *connector) shouldTakeSnapshot(ctx context.Context) bool {
@@ -373,7 +413,7 @@ func (c *connector) prepareSnapshotAndSlot(ctx context.Context) error {
 
 		if err := c.executeSnapshotWithRetry(ctx); err != nil {
 
-			if c.isSnapshotInvalidationError(err) {
+			if c.server != nil && c.isSnapshotInvalidationError(err) {
 				log.Fatal(err)
 			}
 
@@ -585,7 +625,9 @@ func (c *connector) Close() {
 
 		logger.Debug("[connector] closing connector")
 
-		signal.Stop(c.cancelCh)
+		if c.server != nil {
+			signal.Stop(c.cancelCh)
+		}
 		close(c.cancelCh)
 
 		if c.snapshotter != nil {
@@ -610,7 +652,9 @@ func (c *connector) Close() {
 			}
 		}
 
-		c.server.Shutdown()
+		if c.server != nil {
+			c.server.Shutdown()
+		}
 
 		logger.Info("[connector] connector closed successfully")
 	})

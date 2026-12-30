@@ -251,3 +251,79 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	w.n += len(p)
 	return len(p), nil
 }
+
+func TestTransactionEndMarker(t *testing.T) {
+	for _, streamed := range []bool{false, true} {
+		out := make(chan *Message, 3)
+		b := messageBuffer{ctx: t.Context(), outCh: out}
+		var tx streamTxBuffer
+		if streamed {
+			tx.startTx(1)
+		}
+		for i := range 3 {
+			msg := &Message{message: i, xid: 1, commitLSN: 88}
+			if streamed {
+				tx.append(msg, 1)
+			} else {
+				b.buffer(msg)
+			}
+		}
+		if streamed {
+			tx.flushTx(1, b.send, 88, 99)
+		} else {
+			b.flushWithLSN(99)
+		}
+		if len(out) != 3 {
+			t.Fatal("lost transaction messages")
+		}
+		for i := range 3 {
+			msg := <-out
+			if msg.message != i || msg.more != (i != 2) || msg.commitLSN != 88 || (msg.walStart == 99) != (i == 2) {
+				t.Fatal("incorrect commit marker")
+			}
+		}
+	}
+}
+
+func TestStreamAbortDiscardsChanges(t *testing.T) {
+	var tx streamTxBuffer
+	tx.startTx(1)
+	tx.append(&Message{xid: 1}, 1)
+	tx.abortTx(1, 1)
+	tx.flushTx(1, func(*Message) bool { t.Fatal("aborted change delivered"); return false }, 88, 99)
+}
+
+func TestEmbeddedStreamAcknowledgesOnlyTransactionEnd(t *testing.T) {
+	logger.InitLogger(logger.NewSlog(slog.LevelError))
+	var callbacks []*ListenerContext
+	streamer, done := NewEmbeddedStream("", config.Config{}, metric.NewMetric("test_slot"), func(ctx *ListenerContext) {
+		callbacks = append(callbacks, ctx)
+	})
+	s := streamer.(*stream)
+	if done != s.sinkEnd {
+		t.Fatal("wrong stream completion channel")
+	}
+
+	s.messageCH <- &Message{message: 1, walStart: 40, more: true}
+	s.messageCH <- &Message{message: 2, walStart: 99}
+	close(s.messageCH)
+	if err := s.processLoop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(callbacks) != 2 || !callbacks[0].More || callbacks[1].More || s.acked.Load() != 1 {
+		t.Fatal("expected automatic progress for the intermediate message only")
+	}
+
+	if err := callbacks[0].Ack(); err != nil || s.LoadConfirmedXLogPos() != 0 || s.acked.Load() != 1 {
+		t.Fatal("intermediate acknowledgement advanced the transaction")
+	}
+
+	if err := callbacks[1].Ack(); err != nil || s.LoadConfirmedXLogPos() != 99 || s.acked.Load() != 2 {
+		t.Fatal("missing transaction acknowledgement")
+	}
+
+	if s.handleXLogData([]byte{1}, &messageBuffer{}, &streamTxBuffer{}) {
+		t.Fatal("stream continued after malformed WAL")
+	}
+}

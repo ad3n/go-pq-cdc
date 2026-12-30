@@ -7,6 +7,19 @@ ensuring low resource consumption and high performance.
 
 [Debezium vs go-pq-cdc benchmark](./benchmark)
 
+## Embedded connectors
+
+Use `cdc.NewEmbeddedConnector(ctx, cfg, listener)` when the host application owns
+signal handling, HTTP serving and configuration logging. Call `Close` when
+`Start` returns. Cancellation, a broken replication stream or an invalidated
+snapshot stops the affected connector without terminating the host.
+
+For both regular and streamed transactions, `ListenerContext.More` is true
+until the last message. Intermediate callbacks count toward queue progress
+without advancing the confirmed WAL position. Call `Ack` on the final message
+only after the entire transaction is durable. A WAL decode error stops the
+embedded stream so a partial transaction cannot be confirmed.
+
 ## Snapshot Feature
 
 **Capture existing data before starting CDC!** The new snapshot feature enables initial data synchronization, ensuring downstream systems receive both historical and real-time data.

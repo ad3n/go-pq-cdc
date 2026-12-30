@@ -48,7 +48,8 @@ type (
 		Message any
 		Ack     func() error
 
-		Xid uint32
+		Xid  uint32
+		More bool
 
 		CommitLSN pq.LSN
 	}
@@ -59,7 +60,8 @@ type (
 		message  any
 		walStart int64
 
-		xid uint32
+		xid  uint32
+		more bool
 
 		commitLSN pq.LSN
 	}
@@ -98,6 +100,7 @@ type (
 		processStarted      atomic.Bool
 		statusUpdateStarted atomic.Bool
 		statusUpdateFailed  atomic.Bool
+		embedded            bool
 		openFromSnapshotLSN bool
 	}
 
@@ -139,6 +142,17 @@ func (m *Message) transactionScoped() bool {
 }
 
 func NewStream(dsn string, cfg config.Config, m metric.Metric, listenerFunc ListenerFunc) Streamer {
+	return newStream(dsn, cfg, m, listenerFunc)
+}
+
+func NewEmbeddedStream(dsn string, cfg config.Config, m metric.Metric, listenerFunc ListenerFunc) (Streamer, <-chan struct{}) {
+	s := newStream(dsn, cfg, m, listenerFunc)
+	s.embedded = true
+
+	return s, s.sinkEnd
+}
+
+func newStream(dsn string, cfg config.Config, m metric.Metric, listenerFunc ListenerFunc) *stream {
 	s := &stream{
 		conn:         pq.NewConnectionTemplate(dsn),
 		metric:       m,
@@ -148,7 +162,7 @@ func NewStream(dsn string, cfg config.Config, m metric.Metric, listenerFunc List
 		listenerFunc: listenerFunc,
 
 		lastXLogPos: 0,
-		sinkEnd:     make(chan struct{}, 1),
+		sinkEnd:     make(chan struct{}),
 		processEnd:  make(chan struct{}, 1),
 
 		statusUpdateEnd: make(chan struct{}),
@@ -343,6 +357,7 @@ func (b *messageBuffer) warnStalled(blocked time.Duration) {
 
 func (b *messageBuffer) flush() {
 	if b.pending != nil {
+		b.pending.more = true
 		if b.send(b.pending) {
 			b.pending = nil
 		}
@@ -420,6 +435,7 @@ func (s *streamTxBuffer) flushTx(xid uint32, send func(*Message) bool, commitLSN
 	msgs := s.txns[xid]
 	n := len(msgs)
 	for i, msg := range msgs {
+		msg.more = i < n-1
 		msg.commitLSN = commitLSN
 		out := msg
 		if i == n-1 {
@@ -470,7 +486,7 @@ func (s *stream) sink(ctx context.Context) {
 		close(s.messageCH)
 	})
 
-	s.sinkEnd <- struct{}{}
+	close(s.sinkEnd)
 	if !s.closed.Load() {
 
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamShutdownTimeout)
@@ -480,8 +496,12 @@ func (s *stream) sink(ctx context.Context) {
 			logger.Error("replication stream shutdown failed", "error", err)
 		}
 
-		if corrupted {
+		if corrupted && !s.embedded {
 			panic("corrupted connection")
+		}
+
+		if corrupted {
+			logger.Error("postgres replication connection lost")
 		}
 	}
 }
@@ -547,7 +567,9 @@ func (s *stream) sinkLoop(ctx context.Context, buf *messageBuffer, streamBuf *st
 				return true
 			}
 		case message.XLogDataByteID:
-			s.handleXLogData(copyData.Data[1:], buf, streamBuf)
+			if !s.handleXLogData(copyData.Data[1:], buf, streamBuf) {
+				return false
+			}
 		}
 	}
 }
@@ -597,11 +619,11 @@ func (s *stream) handleKeepalive(ctx context.Context, data []byte, buf *messageB
 	return nil
 }
 
-func (s *stream) handleXLogData(data []byte, buf *messageBuffer, streamBuf *streamTxBuffer) {
+func (s *stream) handleXLogData(data []byte, buf *messageBuffer, streamBuf *streamTxBuffer) bool {
 	xld, err := ParseXLogData(data)
 	if err != nil {
 		logger.Error("parse xLog data", "error", err)
-		return
+		return !s.embedded
 	}
 
 	logger.Debug("wal received",
@@ -616,12 +638,17 @@ func (s *stream) handleXLogData(data []byte, buf *messageBuffer, streamBuf *stre
 
 	decodedMsg, err := message.New(xld.WALData, streamBuf.streaming, xld.ServerTime, s.relation)
 	if err != nil {
-		logger.Warn("wal data message parsing error, message dropped", "error", err, "walStart", xld.WALStart)
-		return
+		if !s.embedded {
+			logger.Warn("wal data message parsing error, message dropped", "walStart", xld.WALStart)
+			return true
+		}
+
+		logger.Warn("wal decoding failed, stream stopped", "walStart", xld.WALStart)
+		return false
 	}
 
 	if decodedMsg == nil {
-		return
+		return true
 	}
 
 	switch m := decodedMsg.(type) {
@@ -634,6 +661,7 @@ func (s *stream) handleXLogData(data []byte, buf *messageBuffer, streamBuf *stre
 	}
 
 	s.dispatchMessage(decodedMsg, xld, buf, streamBuf)
+	return true
 }
 
 func (s *stream) dispatchMessage(decodedMsg any, xld XLogData, buf *messageBuffer, streamBuf *streamTxBuffer) {
@@ -728,7 +756,9 @@ func (s *stream) process(ctx context.Context) {
 		logger.Error("replication stream shutdown failed", "error", cErr)
 	}
 
-	panic(err)
+	if !s.embedded {
+		panic(err)
+	}
 }
 
 func (s *stream) processLoop(ctx context.Context) error {
@@ -756,7 +786,9 @@ func (s *stream) processLoop(ctx context.Context) error {
 
 			var done atomic.Bool
 			ackFunc := func() error {
-				s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
+				if !s.embedded || !msg.more {
+					s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
+				}
 
 				if done.CompareAndSwap(false, true) {
 					s.acked.Add(1)
@@ -793,6 +825,7 @@ func (s *stream) processLoop(ctx context.Context) error {
 				Ack:       ackFunc,
 				Xid:       msg.xid,
 				CommitLSN: msg.commitLSN,
+				More:      msg.more,
 			}
 
 			switch lCtx.Message.(type) {
@@ -808,6 +841,9 @@ func (s *stream) processLoop(ctx context.Context) error {
 
 			start := time.Now().UTC()
 			s.listenerFunc(lCtx)
+			if s.embedded && msg.more {
+				ackFunc()
+			}
 			s.metric.SetProcessLatency(time.Since(start).Nanoseconds())
 		}
 	}
