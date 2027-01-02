@@ -16,6 +16,7 @@ import (
 const stallTestInterval = 5 * time.Millisecond
 
 type (
+	// recordingLogger captures sink log calls and forwards them to the shared test logger.
 	recordingLogger struct {
 		delegate logger.Logger
 		mu       sync.Mutex

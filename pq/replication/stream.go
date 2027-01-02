@@ -102,6 +102,8 @@ type (
 		statusUpdateFailed  atomic.Bool
 		embedded            bool
 		openFromSnapshotLSN bool
+
+		ackedThrough atomic.Uint64
 	}
 
 	messageBuffer struct {
@@ -677,6 +679,15 @@ func (s *stream) dispatchMessage(decodedMsg any, xld XLogData, buf *messageBuffe
 		return
 	}
 
+	if s.embedded && s.config.IsHeartbeatEnabled() {
+		// Decoding has already cached the relation. Its metadata is internal
+		// like its rows and must not take the final callback from user data.
+		if rel, ok := decodedMsg.(*format.Relation); ok &&
+			rel.Namespace == s.config.Heartbeat.Table.Schema && rel.Name == s.config.Heartbeat.Table.Name {
+			return
+		}
+	}
+
 	switch msg := decodedMsg.(type) {
 	case *format.Begin:
 		buf.discard()
@@ -697,7 +708,18 @@ func (s *stream) dispatchMessage(decodedMsg any, xld XLogData, buf *messageBuffe
 		streamBuf.stopTx()
 
 	case *format.StreamCommit:
-
+		if s.embedded && s.config.IsHeartbeatEnabled() {
+			// Trimming after subtransaction rollback preserves the surviving final
+			// visible message. Keep one heartbeat for a heartbeat-only transaction.
+			msgs := streamBuf.txns[msg.Xid]
+			n := len(msgs)
+			for n > 0 && s.isHeartbeatMessage(msgs[n-1].message) {
+				n--
+			}
+			if n < len(msgs) {
+				streamBuf.txns[msg.Xid] = msgs[:max(n, 1)]
+			}
+		}
 		streamBuf.flushTx(msg.Xid, buf.send, msg.CommitLSN, msg.TransactionEndLSN)
 
 	case *format.StreamAbort:
@@ -705,7 +727,11 @@ func (s *stream) dispatchMessage(decodedMsg any, xld XLogData, buf *messageBuffe
 		streamBuf.abortTx(msg.Xid, msg.SubXid)
 
 	default:
-
+		// For regular embedded transactions, keep the pending message as the
+		// final callback when the transaction ends with internal heartbeats.
+		if s.embedded && !streamBuf.streaming && buf.pending != nil && s.isHeartbeatMessage(decodedMsg) {
+			return
+		}
 		m := &Message{
 			message:  decodedMsg,
 			walStart: int64(xld.WALStart),
@@ -768,6 +794,10 @@ func (s *stream) processLoop(ctx context.Context) error {
 		xid       uint32
 		gated     bool
 	}
+	// delivered numbers the messages handed to the listener, Relations aside;
+	// ackedThrough is the highest of those numbers acked. See ackHeartbeat.
+	var delivered uint64
+	heartbeatEnabled := s.config.IsHeartbeatEnabled()
 
 	for {
 		select {
@@ -784,27 +814,21 @@ func (s *stream) processLoop(ctx context.Context) error {
 				continue
 			}
 
-			var done atomic.Bool
-			ackFunc := func() error {
-				if !s.embedded || !msg.more {
-					s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
+			if heartbeatEnabled {
+				if s.isHeartbeatMessage(msg.message) {
+					covered := s.ackedThrough.Load() >= delivered
+					s.ackHeartbeat(ctx, msg, covered && (!s.embedded || !msg.more))
+					continue
 				}
 
-				if done.CompareAndSwap(false, true) {
-					s.acked.Add(1)
+				// Relations are sent again after reconnect and do not require
+				// an ACK of their own. Their ACK still covers preceding messages.
+				if _, ok := msg.message.(*format.Relation); !ok {
+					delivered++
 				}
-
-				return nil
 			}
 
-			if s.isHeartbeatMessage(msg.message) {
-				if err := ackFunc(); err != nil {
-					logger.Error("heartbeat auto-ack failed", "error", err)
-				}
-
-				continue
-			}
-
+			// Gate once per transaction, on its first message.
 			if s.guard != nil && msg.transactionScoped() && (!lastGated.gated || msg.xid != lastGated.xid || msg.commitLSN != lastGated.commitLSN) {
 				if err := s.gate(ctx, msg.xid, msg.commitLSN); err != nil {
 					if ctx.Err() != nil {
@@ -819,6 +843,7 @@ func (s *stream) processLoop(ctx context.Context) error {
 				lastGated.xid, lastGated.commitLSN, lastGated.gated = msg.xid, msg.commitLSN, true
 			}
 
+			ackFunc := s.messageAck(msg, delivered)
 			lCtx := &ListenerContext{
 				Context:   ctx,
 				Message:   msg.message,
@@ -849,6 +874,41 @@ func (s *stream) processLoop(ctx context.Context) error {
 	}
 }
 
+// messageAck uses the sequence only for an ACK that can advance heartbeat
+// coverage. A deferred or repeated ACK keeps its own counter and WAL position.
+func (s *stream) messageAck(msg *Message, sequence uint64) func() error {
+	var done atomic.Bool
+	if s.embedded && msg.more {
+		return func() error {
+			s.countAck(&done)
+			return nil
+		}
+	}
+
+	// The sink and status update loops flush the confirmed position. Doing
+	// socket I/O here would serialize callbacks behind the replication read.
+	position := pq.LSN(msg.walStart)
+	if sequence == 0 {
+		return func() error {
+			s.UpdateConfirmedXLogPos(position)
+			s.countAck(&done)
+			return nil
+		}
+	}
+	return func() error {
+		s.UpdateConfirmedXLogPos(position)
+		storeMax(&s.ackedThrough, sequence)
+		s.countAck(&done)
+		return nil
+	}
+}
+
+func (s *stream) countAck(done *atomic.Bool) {
+	if done.CompareAndSwap(false, true) {
+		s.acked.Add(1)
+	}
+}
+
 func (s *stream) gate(ctx context.Context, xid uint32, commitLSN pq.LSN) error {
 	if xid == 0 || commitLSN == 0 {
 
@@ -871,6 +931,39 @@ func (s *stream) gate(ctx context.Context, xid uint32, commitLSN pq.LSN) error {
 		return nil
 	default:
 		return fmt.Errorf("%w: %w", ErrVisibilityGuard, err)
+	}
+}
+
+// ackHeartbeat stands in for the listener's Ack on a heartbeat message, which
+// is never delivered. It always counts the message as acked, so the keepalive's
+// sent == acked check stays balanced, but it confirms the heartbeat's position
+// only when covered, so that a restart never makes the server skip messages the
+// listener still holds, such as a bulk connector's unflushed batch. Covered
+// means the most recently delivered message, Relations aside, has been acked,
+// directly or through a later Ack, which by contract covers everything
+// delivered before it. The rule follows delivery order, not positions: an Ack
+// moves the confirmed position only to its own message's walStart, and not at
+// all for a message delivered with walStart 0.
+//
+// covered cannot go stale: delivered only changes on this goroutine, which is
+// here, and ackedThrough only grows. A sink send that gives up on a cancelled
+// ctx drops its message without a trace, so a heartbeat taken after the
+// cancellation does not confirm. If ctx is still live here, everything before
+// the heartbeat was sent before any later cancellation.
+func (s *stream) ackHeartbeat(ctx context.Context, msg *Message, covered bool) {
+	if covered && ctx.Err() == nil {
+		s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
+	}
+	s.acked.Add(1)
+}
+
+// storeMax raises v to n unless it already holds n or more.
+func storeMax(v *atomic.Uint64, n uint64) {
+	for {
+		cur := v.Load()
+		if cur >= n || v.CompareAndSwap(cur, n) {
+			return
+		}
 	}
 }
 
