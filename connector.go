@@ -85,6 +85,7 @@ func NewEmbeddedConnector(ctx context.Context, cfg config.Config, listenerFunc r
 }
 
 func newConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc, embedded bool) (Connector, error) {
+	useDefaultLogger := cfg.Logger.Logger == nil
 	cfg.SetDefault()
 	if err := cfg.Validate(); err != nil {
 		return nil, errors.Wrap(err, "config validation")
@@ -94,7 +95,11 @@ func newConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 		cfg.Print()
 	}
 
-	logger.InitLogger(cfg.Logger.Logger)
+	if useDefaultLogger {
+		logger.InitSlog(cfg.Logger.LogLevel)
+	} else {
+		logger.InitLogger(cfg.Logger.Logger)
+	}
 	applyVisibilityDiscovery(&cfg)
 
 	if cfg.IsSnapshotOnlyMode() {

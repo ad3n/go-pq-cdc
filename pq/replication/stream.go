@@ -628,12 +628,14 @@ func (s *stream) handleXLogData(data []byte, buf *messageBuffer, streamBuf *stre
 		return !s.embedded
 	}
 
-	logger.Debug("wal received",
-		"walDataLen", len(xld.WALData),
-		"walStart", xld.WALStart,
-		"walEnd", xld.ServerWALEnd,
-		"serverTime", xld.ServerTime,
-	)
+	if logger.DebugEnabled() {
+		logger.Debug("wal received",
+			"walDataLen", len(xld.WALData),
+			"walStart", xld.WALStart,
+			"walEnd", xld.ServerWALEnd,
+			"serverTime", xld.ServerTime,
+		)
+	}
 
 	s.UpdateXLogPos(xld.ServerWALEnd)
 	s.metric.SetCDCLatency(time.Now().UTC().Sub(xld.ServerTime).Nanoseconds())
