@@ -40,8 +40,6 @@ func NewInsert(data []byte, streamedTransaction bool, relation map[uint32]*Relat
 	msg.TableNamespace = rel.Namespace
 	msg.TableName = rel.Name
 
-	msg.Decoded = make(map[string]any)
-
 	var err error
 	msg.Decoded, err = msg.TupleData.DecodeWithColumn(rel.Columns)
 	if err != nil {
